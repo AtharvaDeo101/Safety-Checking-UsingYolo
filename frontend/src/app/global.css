@@ -71,3 +71,18 @@
     @apply text-left;
   }
 }
+
+/* Landing page */
+.hazard-stripe {
+  background: repeating-linear-gradient(-45deg, #f9a800 0 22px, #000 22px 44px);
+}
+.alert-flash {
+  animation: alert-flash 0.8s step-end 4;
+}
+@keyframes alert-flash {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.2; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .alert-flash { animation: none; }
+}

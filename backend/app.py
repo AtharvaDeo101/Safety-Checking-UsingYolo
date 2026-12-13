@@ -1,5 +1,4 @@
-# app.py – Flask backend with GPU‑accelerated YOLO inference
-# Supports: Webcam | Phone Camera (IP Webcam) | CCTV (RTSP)
+
 from flask import Flask, Response, jsonify, request
 from flask_cors import CORS
 import cv2
@@ -132,6 +131,32 @@ def reset_stats():
         for k in stats:
             stats[k] = 0.0 if isinstance(stats[k], float) else 0
 
+GEAR_CLASSES = {"hardhat", "mask", "safety vest", "safety_vest", "vest"}
+
+def is_missing_gear(class_name):
+    """The model names these NO-Hardhat, NO-Mask and NO-Safety Vest."""
+    name = class_name.lower()
+    return name.startswith("no-") or "without" in name
+
+def count_persons(boxes):
+    """
+    Return (total, without_gear, with_gear), counting people rather than gear items,
+    so one person missing a hardhat and a vest is one violation.
+    ponytail: matches gear to a person by box centre, so overlapping people can share
+    a violation; use pose or best-overlap matching if crowds matter.
+    """
+    persons = [b for b in boxes if b[5].lower() == "person"]
+
+    def has(person, items):
+        return any(person[0] <= (b[0] + b[2]) / 2 <= person[2] and
+                   person[1] <= (b[1] + b[3]) / 2 <= person[3] for b in items)
+
+    missing = [b for b in boxes if b[6]]
+    gear = [b for b in boxes if b[5].lower() in GEAR_CLASSES]
+    without = sum(has(p, missing) for p in persons)
+    with_gear = sum(has(p, gear) and not has(p, missing) for p in persons)
+    return len(persons), without, with_gear
+
 # ---------- 5. Threads ----------
 def camera_reader_thread():
     """Continuously read frames – handles both local and network cameras."""
@@ -183,10 +208,6 @@ def inference_thread():
             results = model(frame, imgsz=320, verbose=False, device=device)
             last_boxes = []
 
-            total_persons = 0
-            persons_without = 0
-            persons_with = 0
-
             for result in results:
                 if result.boxes is not None and len(result.boxes) > 0:
                     boxes = result.boxes.xyxy.cpu().numpy()
@@ -198,16 +219,11 @@ def inference_thread():
                         x1, y1, x2, y2 = map(int, boxes[i])
                         conf = confs[i]
                         class_name = names[int(cls_ids[i])]
-                        is_violation = class_name.startswith("no-") or "without" in class_name.lower()
+                        is_violation = is_missing_gear(class_name)
 
                         last_boxes.append((x1, y1, x2, y2, conf, class_name, is_violation))
 
-                        if class_name.lower() == "person":
-                            total_persons += 1
-                        elif is_violation:
-                            persons_without += 1
-                        elif class_name.lower() in ["hardhat", "mask", "safety vest", "safety_vest", "vest"]:
-                            persons_with += 1
+            total_persons, persons_without, persons_with = count_persons(last_boxes)
 
             with stats_lock:
                 stats["total_persons"] = total_persons

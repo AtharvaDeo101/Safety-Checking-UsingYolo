@@ -1,15 +1,12 @@
 "use client"
 
 import { useState, useEffect, useCallback } from "react"
-import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { GeistSans } from "geist/font/sans"
+import { Camera, Monitor, Shield, Smartphone, Video } from "lucide-react"
+import Link from "next/link"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import {
-  Camera, Info, Users, AlertTriangle, TrendingUp,
-  ArrowLeft, Wifi, WifiOff, Monitor, Smartphone, Video
-} from "lucide-react"
-import Link from "next/link"
+import { focus, primaryButton, textLink } from "@/lib/styles"
 
 const API_BASE_URL = "http://localhost:5000"
 
@@ -129,7 +126,7 @@ export default function Dashboard() {
         headers: { "Content-Type": "application/json" },
       })
       const result = await response.json()
-      if (!response.ok) throw new Error(result?.status || result?.detail || "Failed to start camera")
+      if (!response.ok) throw new Error(result?.detail || result?.status || "Failed to start camera")
 
       const successStatuses = ["Camera started", "Camera already running"]
       if (successStatuses.includes(result.status)) {
@@ -177,259 +174,173 @@ export default function Dashboard() {
   }
 
   // ── Source option config ─────────────────────────────────────────
-  const sourceOptions: { type: CameraType; label: string; icon: React.ReactNode; desc: string }[] = [
-    { type: "webcam",  label: "Webcam",       icon: <Monitor className="h-5 w-5" />,    desc: "Local USB / built-in webcam" },
-    { type: "phone",   label: "Phone Camera", icon: <Smartphone className="h-5 w-5" />, desc: "Via IP Webcam app (same Wi-Fi)" },
-    { type: "cctv",    label: "CCTV / NVR",   icon: <Video className="h-5 w-5" />,      desc: "Via RTSP stream URL" },
-  ]
+  const sourceOptions = [
+    { type: "webcam", label: "Webcam",       icon: Monitor,    desc: "Built-in or USB camera" },
+    { type: "phone",  label: "Phone Camera", icon: Smartphone, desc: "IP Webcam app, same Wi-Fi" },
+    { type: "cctv",   label: "CCTV / NVR",   icon: Video,      desc: "RTSP stream URL" },
+  ] as const
+  const sourceLabel = sourceOptions.find((s) => s.type === cameraType)?.label
+
+  // ── Alert bar: one state at a time, in safety-sign colours ───────
+  const people = stats.total_persons
+  const missing = stats.persons_without_safety_gear
+  const peopleText = `${people} ${people === 1 ? "person" : "people"}`
+  const alert =
+    backendOnline === false
+      ? { border: "border-[#F9A800]", bar: "bg-[#F9A800] text-black", title: "Detector offline", text: "Start the backend, then refresh this page" }
+      : !isRunning
+        ? { border: "border-neutral-800", bar: "bg-neutral-800 text-white", title: "Camera off", text: "Choose a camera to start monitoring" }
+        : missing > 0
+          ? { border: "border-[#C8102E]", bar: "bg-[#C8102E] text-white", title: "Safety gear missing", text: `${missing} of ${peopleText} ${missing === 1 ? "needs" : "need"} attention` }
+          : people > 0
+            ? { border: "border-[#1B7A48]", bar: "bg-[#1B7A48] text-white", title: "No missing gear found", text: `${peopleText} in view` }
+            : { border: "border-[#005387]", bar: "bg-[#005387] text-white", title: "Monitoring", text: "No one in view" }
+
+  const hint = "text-sm leading-relaxed text-neutral-600 dark:text-neutral-400"
 
   return (
-    <div className="min-h-screen bg-background">
-      {/* Header */}
-      <header className="border-b bg-green-500 backdrop-blur supports-[backdrop-filter]:bg-dark-green-500/60">
-        <div className="container mx-auto px-4 h-16 flex items-center justify-between">
-          <Link href="/" className="flex items-center space-x-2 text-muted-foreground hover:text-foreground">
-            <ArrowLeft className="h-4 w-4" />
-            <span>Back to Home</span>
-          </Link>
-          <h1 className="text-xl font-bold">Safety Detection Dashboard</h1>
-          <div className="flex items-center space-x-2 text-sm">
-            {backendOnline === null ? (
-              <span className="text-muted-foreground">Checking...</span>
-            ) : backendOnline ? (
-              <span className="flex items-center gap-1 text-green-700 font-medium">
-                <Wifi className="h-4 w-4" /> Backend Online
-              </span>
-            ) : (
-              <span className="flex items-center gap-1 text-red-600 font-medium">
-                <WifiOff className="h-4 w-4" /> Backend Offline
-              </span>
-            )}
-          </div>
-        </div>
+    <div className={`${GeistSans.className} min-h-screen bg-white text-neutral-950 dark:bg-neutral-950 dark:text-neutral-50`}>
+      <div className="hazard-stripe h-4" aria-hidden="true" />
+
+      <header className="container mx-auto flex items-center justify-between px-5 py-5">
+        <Link href="/" className={`flex items-center gap-2 text-xl font-bold ${focus}`}>
+          <Shield className="h-7 w-7" />
+          SafetyAI
+        </Link>
+        <Link href="/" className={`font-medium ${textLink}`}>Back to Home</Link>
       </header>
 
-      <div className="container mx-auto py-6">
-        <div className="flex flex-col space-y-6">
-          <div className="flex flex-col space-y-2">
-            <h1 className="text-3xl font-bold">Safety Equipment Detection</h1>
-            <p className="text-muted-foreground">
-              Detect safety equipment like hardhats, masks, and safety vests in real-time
-            </p>
-          </div>
+      <main className="container mx-auto px-5">
+        <section className="mb-8 mt-4 flex flex-col md:flex-row md:items-center md:justify-between">
+          <h1 className="text-5xl font-bold leading-tight tracking-tighter md:pr-8 md:text-7xl">Live monitor.</h1>
+          <p className="mt-3 max-w-sm text-lg">
+            Detect safety equipment like hardhats, masks, and safety vests in real-time.
+          </p>
+        </section>
 
-          {/* Error display */}
-          {(error || sourceError) && (
-            <Card className="border-red-500">
-              <CardContent className="pt-6">
-                <div className="flex items-center space-x-2 text-red-600">
-                  <AlertTriangle className="h-5 w-5 shrink-0" />
-                  <p>{sourceError || error}</p>
-                </div>
-                {!backendOnline && (
-                  <p className="text-sm text-muted-foreground mt-2 ml-7">
-                    Run <code className="bg-muted px-1 rounded">python app.py</code> to start the Flask backend.
-                  </p>
-                )}
-              </CardContent>
-            </Card>
-          )}
+        <div className="grid items-start gap-10 lg:grid-cols-[minmax(0,1fr)_21rem]">
+          {/* ── Video feed and alert bar ── */}
+          <section aria-label="Camera feed" className={`overflow-hidden rounded-lg border-4 ${alert.border}`}>
+            <div className="flex aspect-[4/3] max-h-[65vh] w-full items-center justify-center bg-black">
+              {isRunning ? (
+                <img src={`${API_BASE_URL}/video_feed`} alt="Live camera feed with detections" className="h-full w-full object-contain" />
+              ) : (
+                <Camera className="h-16 w-16 text-white/50" aria-hidden="true" />
+              )}
+            </div>
+            <div role="status" className={`flex flex-col gap-1 px-5 py-4 sm:flex-row sm:items-center sm:justify-between ${alert.bar}`}>
+              <p className="text-2xl font-bold tracking-tight md:text-3xl">{alert.title}</p>
+              <p className="text-base md:text-lg">{alert.text}</p>
+            </div>
+          </section>
 
-          {/* ── Camera Source Selector ── */}
-          <Card>
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2">
-                <Camera className="h-5 w-5" />
-                Camera Source
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              {/* 3-way toggle */}
-              <div className="grid grid-cols-3 gap-3">
-                {sourceOptions.map(({ type, label, icon, desc }) => (
-                  <button
+          {/* ── Camera controls ── */}
+          <section>
+            <fieldset disabled={isRunning || isLoading}>
+              <legend className="mb-4 text-3xl leading-snug">Camera source</legend>
+              <div className="flex flex-col gap-3">
+                {sourceOptions.map(({ type, label, icon: Icon, desc }) => (
+                  <label
                     key={type}
-                    onClick={() => { if (!isRunning) { setCameraType(type); setSourceError(null) } }}
-                    disabled={isRunning}
-                    className={`
-                      flex flex-col items-center gap-2 p-4 rounded-lg border-2 transition-all text-center
-                      ${cameraType === type
-                        ? "border-green-500 bg-green-50 dark:bg-green-950 text-green-700 dark:text-green-300"
-                        : "border-muted hover:border-muted-foreground/50 text-muted-foreground"
-                      }
-                      ${isRunning ? "opacity-50 cursor-not-allowed" : "cursor-pointer"}
-                    `}
+                    className={`flex items-center gap-4 rounded-lg border-2 p-3 transition-colors focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 ${
+                      cameraType === type
+                        ? "border-[#005387] bg-[#005387] text-white"
+                        : "border-neutral-200 hover:border-neutral-400 dark:border-neutral-800 dark:hover:border-neutral-600"
+                    } ${isRunning ? "cursor-not-allowed opacity-60" : "cursor-pointer"}`}
                   >
-                    {icon}
-                    <span className="font-semibold text-sm">{label}</span>
-                    <span className="text-xs leading-tight">{desc}</span>
-                  </button>
+                    <input
+                      type="radio"
+                      name="camera-source"
+                      className="sr-only"
+                      checked={cameraType === type}
+                      onChange={() => { setCameraType(type); setSourceError(null); setError(null) }}
+                    />
+                    <Icon className="h-6 w-6 shrink-0" aria-hidden="true" />
+                    <span>
+                      <span className="block font-bold">{label}</span>
+                      <span className="block text-sm">{desc}</span>
+                    </span>
+                  </label>
                 ))}
               </div>
 
-              {/* Phone URL input */}
               {cameraType === "phone" && (
-                <div className="space-y-2 pt-2">
-                  <Label htmlFor="phone-url" className="flex items-center gap-2">
-                    <Smartphone className="h-4 w-4" />
-                    IP Webcam URL
-                  </Label>
-                  <Input
-                    id="phone-url"
-                    value={phoneUrl}
-                    onChange={(e) => setPhoneUrl(e.target.value)}
-                    placeholder="http://192.168.1.x:8080/video"
-                    disabled={isRunning}
-                    className="font-mono text-sm"
-                  />
-                  <p className="text-xs text-muted-foreground">
-                    Install <strong>IP Webcam</strong> (Android) or <strong>IP Camera Lite</strong> (iOS).
-                    Open the app → Start server → use the URL shown (e.g.{" "}
-                    <code className="bg-muted px-1 rounded">http://192.168.1.5:8080/video</code>).
-                    Your phone and PC must be on the same Wi-Fi.
+                <div className="mt-5 space-y-2">
+                  <Label htmlFor="phone-url">IP Webcam URL</Label>
+                  <Input id="phone-url" value={phoneUrl} onChange={(e) => setPhoneUrl(e.target.value)} placeholder="http://192.168.1.x:8080/video" />
+                  <p className={hint}>
+                    Install <strong>IP Webcam</strong> (Android) or <strong>IP Camera Lite</strong> (iOS), start the server
+                    and enter the URL it shows. Your phone and PC must be on the same Wi-Fi.
                   </p>
                 </div>
               )}
 
-              {/* RTSP URL input */}
               {cameraType === "cctv" && (
-                <div className="space-y-2 pt-2">
-                  <Label htmlFor="rtsp-url" className="flex items-center gap-2">
-                    <Video className="h-4 w-4" />
-                    RTSP Stream URL
-                  </Label>
-                  <Input
-                    id="rtsp-url"
-                    value={rtspUrl}
-                    onChange={(e) => setRtspUrl(e.target.value)}
-                    placeholder="rtsp://admin:password@192.168.1.x:554/stream1"
-                    disabled={isRunning}
-                    className="font-mono text-sm"
-                  />
-                  <p className="text-xs text-muted-foreground">
-                    Format: <code className="bg-muted px-1 rounded">rtsp://username:password@camera_ip:554/stream_path</code>.
-                    Check your camera&apos;s manual for the stream path.
-                    Test in <strong>VLC → Media → Open Network Stream</strong> first.
+                <div className="mt-5 space-y-2">
+                  <Label htmlFor="rtsp-url">RTSP Stream URL</Label>
+                  <Input id="rtsp-url" value={rtspUrl} onChange={(e) => setRtspUrl(e.target.value)} placeholder="rtsp://admin:password@192.168.1.x:554/stream1" />
+                  <p className={hint}>
+                    Check your camera&apos;s manual for the stream path. Test it first in VLC under Media, Open Network Stream.
                   </p>
                 </div>
               )}
+            </fieldset>
 
-              {isRunning && (
-                <p className="text-xs text-amber-600 flex items-center gap-1">
-                  <AlertTriangle className="h-3 w-3" />
-                  Stop the camera to change source.
-                </p>
-              )}
-            </CardContent>
-          </Card>
+            <button
+              type="button"
+              onClick={isRunning ? stopCamera : startCamera}
+              disabled={isLoading || backendOnline === false}
+              className={`mt-5 w-full disabled:pointer-events-none disabled:opacity-50 ${primaryButton}`}
+            >
+              {isLoading ? "Processing..." : isRunning ? "Stop Camera" : `Start ${sourceLabel}`}
+            </button>
+            {isRunning && <p className={`mt-3 ${hint}`}>Stop the camera to change source.</p>}
 
-          {/* ── Video Feed ── */}
-          <Card>
-            <CardContent className="pt-6">
-              <div className="flex flex-col space-y-4">
-                <div className="relative aspect-video w-full bg-black rounded-lg overflow-hidden">
-                  {isRunning ? (
-                    <img
-                      src={`${API_BASE_URL}/video_feed`}
-                      alt="Video feed"
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <div className="absolute inset-0 flex items-center justify-center">
-                      <div className="flex flex-col items-center space-y-4">
-                        <Camera className="h-16 w-16 text-white/50" />
-                        <p className="text-white text-lg">Camera is off</p>
-                        <p className="text-white/50 text-sm">
-                          {cameraType === "webcam" && "Local webcam will be used"}
-                          {cameraType === "phone" && `Phone: ${phoneUrl}`}
-                          {cameraType === "cctv" && `CCTV: ${rtspUrl}`}
-                        </p>
-                      </div>
-                    </div>
-                  )}
-                </div>
-                <div className="flex justify-center">
-                  <Button
-                    size="lg"
-                    onClick={isRunning ? stopCamera : startCamera}
-                    variant={isRunning ? "destructive" : "default"}
-                    disabled={isLoading || backendOnline === false}
-                  >
-                    {isLoading
-                      ? "Processing..."
-                      : isRunning
-                        ? "Stop Camera"
-                        : `Start ${sourceOptions.find(s => s.type === cameraType)?.label}`
-                    }
-                  </Button>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-
-          {/* ── Stats ── */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <Card>
-              <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                <CardTitle className="text-sm font-medium">Total Persons</CardTitle>
-                <Users className="h-4 w-4 text-muted-foreground" />
-              </CardHeader>
-              <CardContent>
-                <div className="text-2xl font-bold">{stats.total_persons}</div>
-                <p className="text-xs text-muted-foreground">Currently detected</p>
-              </CardContent>
-            </Card>
-
-            <Card>
-              <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                <CardTitle className="text-sm font-medium">Without Safety Gear</CardTitle>
-                <AlertTriangle className="h-4 w-4 text-red-500" />
-              </CardHeader>
-              <CardContent>
-                <div className="text-2xl font-bold text-red-600">{stats.persons_without_safety_gear}</div>
-                <p className="text-xs text-muted-foreground">Missing equipment</p>
-              </CardContent>
-            </Card>
-
-            <Card>
-              <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                <CardTitle className="text-sm font-medium">Non-Compliance Rate</CardTitle>
-                <TrendingUp className="h-4 w-4 text-muted-foreground" />
-              </CardHeader>
-              <CardContent>
-                <div className="text-2xl font-bold">{stats.percentage_without_gear.toFixed(1)}%</div>
-                <p className="text-xs text-muted-foreground">Without safety gear</p>
-              </CardContent>
-            </Card>
-          </div>
-
-          {/* ── Legend ── */}
-          <Card>
-            <CardHeader>
-              <CardTitle className="flex items-center">
-                <Info className="mr-2 h-5 w-5" />
-                Detection Legend
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="flex items-center space-x-2">
-                  <div className="w-4 h-4 bg-green-500 rounded-full"></div>
-                  <span>Safety Equipment Present</span>
-                </div>
-                <div className="flex items-center space-x-2">
-                  <div className="w-4 h-4 bg-red-500 rounded-full"></div>
-                  <span>Safety Equipment Missing</span>
-                </div>
-                <div className="flex items-center space-x-2">
-                  <span className="font-semibold">Detected Classes:</span>
-                  <span>Hardhat, Mask, Safety Vest, Person, etc.</span>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
+            {(error || sourceError) && (
+              <p role="alert" className="mt-5 rounded-lg border-2 border-[#C8102E] p-4 font-medium">{sourceError || error}</p>
+            )}
+            {backendOnline === false && (
+              <p className={`mt-5 ${hint}`}>
+                To start the backend, run this in the project folder:
+                <code className="mt-2 block break-all rounded bg-neutral-100 p-3 text-neutral-950 dark:bg-neutral-900 dark:text-neutral-50">
+                  .\.venv\Scripts\python.exe backend\app.py
+                </code>
+              </p>
+            )}
+          </section>
         </div>
-      </div>
+      </main>
+
+      {/* ── Stats ── */}
+      <section className="mt-16 border-y border-neutral-200 bg-neutral-50 dark:border-neutral-800 dark:bg-neutral-900">
+        <dl className="container mx-auto grid grid-cols-1 gap-x-6 gap-y-10 px-5 py-14 sm:grid-cols-3">
+          {[
+            ["Total Persons", people],
+            ["Without Safety Gear", missing],
+            ["Non-Compliance Rate", `${stats.percentage_without_gear.toFixed(1)}%`],
+          ].map(([label, value]) => (
+            <div key={label} className="flex flex-col-reverse">
+              <dt className="text-lg text-neutral-600 dark:text-neutral-300">{label}</dt>
+              <dd className="text-5xl font-bold tabular-nums tracking-tighter lg:text-6xl">{value}</dd>
+            </div>
+          ))}
+        </dl>
+      </section>
+
+      {/* ── Legend ── */}
+      <section className="container mx-auto px-5 py-14">
+        <h2 className="mb-6 text-3xl font-bold tracking-tighter lg:text-4xl">Detection Legend</h2>
+        <ul className="flex flex-col gap-4 text-lg md:flex-row md:gap-12">
+          <li className="flex items-center gap-3">
+            <span className="h-7 w-7 shrink-0 border-4 border-[#00FF00]" aria-hidden="true" />
+            Green box: person or safety equipment found
+          </li>
+          <li className="flex items-center gap-3">
+            <span className="h-7 w-7 shrink-0 border-4 border-[#FF0000]" aria-hidden="true" />
+            Red box: safety equipment missing
+          </li>
+        </ul>
+      </section>
     </div>
   )
 }
