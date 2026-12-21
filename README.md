@@ -71,7 +71,7 @@ Boxes on the picture are green for gear that is present and red for gear that is
 ## Live Connection
 The dashboard opens one WebSocket to `ws://localhost:5000/ws`. Only pages served from `http://localhost:3000` may connect.
 
-- **Browser to backend:** `{"type": "watch", "cameras": {"<camera id>": 6}}` lists the cameras on screen and the frames per second wanted for each (1 to 30). Send it again whenever the view changes.
+- **Browser to backend:** `{"type": "watch", "cameras": {"<camera id>": 15}}` lists the cameras on screen and the frames per second wanted for each (1 to 30). Send it again whenever the view changes.
 - **Backend to browser, text:** `{"type": "status", "detector_ok", "locations", "alerts"}`, sent whenever something changes and at least every 5 seconds.
 - **Backend to browser, binary:** one byte with the length of the camera id, the camera id, then a JPEG. A slow screen skips frames instead of falling behind.
 

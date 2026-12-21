@@ -115,7 +115,7 @@ function Tile({ camera, detectorOk, place }: { camera: Camera; detectorOk: boole
       className={`group block overflow-hidden rounded-md border-2 bg-black ${describe(camera, detectorOk).tone.split(" ")[0]} ${focus}`}
     >
       <div className="relative aspect-video">
-        <Feed camera={camera} fps={6} />
+        <Feed camera={camera} fps={15} />
         <p className="absolute left-2 top-2 rounded bg-black/70 px-2 py-1 text-sm font-semibold text-white group-hover:underline">
           {camera.name}
           {place && <span className="font-normal text-neutral-300"> in {place}</span>}

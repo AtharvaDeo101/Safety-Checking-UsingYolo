@@ -402,7 +402,9 @@ def live(ws):
                 ws.send(state)
                 last_status, status_sent = state, now
         for cid, w in watching.items():
-            if now - w["sent"] < 1 / w["fps"] or (camera := find_camera(cid)) is None:
+            # 0.8: a camera's frames never arrive exactly on time, and waiting the full 1/fps
+            # after a late one makes the next one miss its slot (30 fps became 20).
+            if now - w["sent"] < 0.8 / w["fps"] or (camera := find_camera(cid)) is None:
                 continue
             seq, jpeg = camera.jpeg()
             if jpeg is not None and seq != w["seq"]:
