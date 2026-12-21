@@ -1,23 +1,25 @@
-
-from flask import Flask, Response, jsonify, request
-from flask_cors import CORS
-import cv2
+"""SafetyAI backend: watches every CCTV camera in cameras.json and flags missing safety gear."""
+import json
 import os
-import platform
 import threading
 import time
-import numpy as np
+import uuid
+from collections import deque
+from urllib.parse import urlsplit
+
+import cv2
 import torch
+from flask import Flask, Response, jsonify, request
+from flask_cors import CORS
 from ultralytics import YOLO
 
 app = Flask(__name__)
 CORS(app,
      origins=["http://localhost:3000"],
-     supports_credentials=True,
-     allow_headers=["Content-Type", "Authorization"],
-     methods=["GET", "POST", "OPTIONS"])
+     allow_headers=["Content-Type"],
+     methods=["GET", "POST", "DELETE", "OPTIONS"])
 
-# ---------- 1. Load model on GPU if available ----------
+# ---------- 1. Model ----------
 device = "cuda" if torch.cuda.is_available() else "cpu"
 print(f"[INFO] Using device: {device}")
 
@@ -28,115 +30,29 @@ if not os.path.exists(model_path):
 model = YOLO(model_path)
 model.to(device)
 
-# ---------- 2. Global state ----------
-camera = None
-camera_active = False
-stats_lock = threading.Lock()
+# ---------- 2. Configuration ----------
+# Holds camera logins, so it is listed in .gitignore.
+CONFIG_PATH = os.path.join(os.path.dirname(__file__), "cameras.json")
+MAX_WIDTH = 960            # frames are shrunk to this width before detection
+IMAGE_SIZE = 640 if device == "cuda" else 320
+DETECT_INTERVAL = 0.1      # seconds between passes over all cameras
+BATCH_SIZE = 8
+JPEG_QUALITY = 80
+CONNECT_TIMEOUT_MS = 10000
+RETRY_DELAY = 5            # seconds before reconnecting to a lost camera
+ALERT_AFTER = 3            # detections in a row before an alert is logged
+ALERT_COOLDOWN = 30        # seconds a camera must be clear before a new incident is logged
 
-latest_raw_frame = None
-latest_processed_frame = None
-frame_lock = threading.Lock()
-
-# ✅ NEW: Camera source config
-camera_source = {
-    "type": "webcam",       # "webcam" | "phone" | "cctv"
-    "phone_url": "",        # e.g. http://192.168.1.5:8080/video
-    "rtsp_url": ""          # e.g. rtsp://admin:pass@192.168.1.10:554/stream
-}
-
-stats = {
-    "total_persons": 0,
-    "persons_without_safety_gear": 0,
-    "persons_with_safety_gear": 0,
-    "percentage_without_gear": 0.0,
-    "percentage_with_gear": 0.0
-}
-
-# ---------- 3. Configuration ----------
-SKIP_FRAMES = 2
-JPEG_QUALITY = 85
-TARGET_FPS = 30
-FRAME_W, FRAME_H = 640, 480
-
-# ---------- 4. Helper functions ----------
-def open_webcam():
-    """Open local webcam (index 0-2)."""
-    is_windows = platform.system() == "Windows"
-    for index in [0, 1, 2]:
-        cap = cv2.VideoCapture(index, cv2.CAP_DSHOW) if is_windows else cv2.VideoCapture(index)
-        if cap.isOpened():
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_W)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
-            cap.set(cv2.CAP_PROP_FPS, TARGET_FPS)
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            for _ in range(3):
-                cap.read()
-            print(f"[INFO] Webcam opened at index {index}")
-            return cap
-        cap.release()
-    return None
-
-def open_phone_camera(url: str):
-    """
-    Open phone camera via IP Webcam app.
-    URL format: http://<phone_ip>:8080/video
-    The app streams MJPEG, which OpenCV handles natively.
-    """
-    if not url:
-        print("[ERROR] Phone camera URL is empty.")
-        return None
-    cap = cv2.VideoCapture(url)
-    if cap.isOpened():
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        print(f"[INFO] Phone camera opened: {url}")
-        return cap
-    print(f"[ERROR] Could not open phone camera at {url}")
-    return None
-
-def open_cctv_camera(rtsp_url: str):
-    """
-    Open CCTV camera via RTSP stream.
-    URL format: rtsp://<user>:<pass>@<ip>:<port>/<stream_path>
-    Uses FFMPEG backend for reliable RTSP handling.
-    """
-    if not rtsp_url:
-        print("[ERROR] RTSP URL is empty.")
-        return None
-    # CAP_FFMPEG is the most reliable backend for RTSP
-    cap = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)
-    if cap.isOpened():
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        # RTSP-specific: reduce latency by using TCP transport
-        # (some cameras need UDP; switch if TCP fails)
-        print(f"[INFO] CCTV camera opened: {rtsp_url}")
-        return cap
-    print(f"[ERROR] Could not open CCTV at {rtsp_url}")
-    return None
-
-def open_camera():
-    """Route to the correct camera opener based on camera_source['type']."""
-    src_type = camera_source["type"]
-    if src_type == "webcam":
-        return open_webcam()
-    elif src_type == "phone":
-        return open_phone_camera(camera_source["phone_url"])
-    elif src_type == "cctv":
-        return open_cctv_camera(camera_source["rtsp_url"])
-    else:
-        print(f"[ERROR] Unknown camera type: {src_type}")
-        return None
-
-def reset_stats():
-    with stats_lock:
-        for k in stats:
-            stats[k] = 0.0 if isinstance(stats[k], float) else 0
-
+# ---------- 3. Detection helpers ----------
 GEAR_CLASSES = {"hardhat", "mask", "safety vest", "safety_vest", "vest"}
+MISSING_LABELS = {"no-hardhat": "Hard hat", "no-mask": "Mask", "no-safety vest": "Safety vest"}
+
 
 def is_missing_gear(class_name):
     """The model names these NO-Hardhat, NO-Mask and NO-Safety Vest."""
     name = class_name.lower()
     return name.startswith("no-") or "without" in name
+
 
 def count_persons(boxes):
     """
@@ -157,238 +73,269 @@ def count_persons(boxes):
     with_gear = sum(has(p, gear) and not has(p, missing) for p in persons)
     return len(persons), without, with_gear
 
-# ---------- 5. Threads ----------
-def camera_reader_thread():
-    """Continuously read frames – handles both local and network cameras."""
-    global camera, camera_active, latest_raw_frame
-    consecutive_failures = 0
-    MAX_FAILURES = 30  # Allow brief network hiccups before giving up
 
-    while camera_active and camera is not None and camera.isOpened():
-        success, frame = camera.read()
-        if not success:
-            consecutive_failures += 1
-            print(f"[WARN] Frame read failed ({consecutive_failures}/{MAX_FAILURES})")
-            if consecutive_failures >= MAX_FAILURES:
-                print("[ERROR] Too many consecutive failures. Stopping camera.")
-                camera_active = False
-                break
-            time.sleep(0.05)
-            continue
+def draw(frame, boxes):
+    for x1, y1, x2, y2, conf, name, missing in boxes:
+        color = (0, 0, 255) if missing else (0, 255, 0)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+        cv2.putText(frame, f"{name} {conf:.2f}", (x1, max(y1 - 8, 14)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+    return frame
 
-        consecutive_failures = 0  # reset on success
 
-        # Flip only for webcam (mirroring makes sense for local cam only)
-        frame = cv2.flip(frame, 1)
+# ---------- 4. Cameras ----------
+alerts = deque(maxlen=50)  # newest first, kept in memory only
 
-        # Resize network frames to target resolution for consistent inference
-        if frame.shape[1] != FRAME_W or frame.shape[0] != FRAME_H:
-            frame = cv2.resize(frame, (FRAME_W, FRAME_H))
 
-        with frame_lock:
-            latest_raw_frame = frame
+class Camera:
+    """One CCTV stream. Keeps itself connected until stop() is called."""
 
-def inference_thread():
-    """Run YOLO inference independently – draws on latest raw frame."""
-    global latest_processed_frame, camera_active
-    frame_count = 0
-    last_boxes = []
+    def __init__(self, id, name, url):
+        self.id, self.name, self.url = id, name, url
+        self.status = "connecting"   # connecting | live | offline
+        self.lock = threading.Lock()
+        self.stopped = threading.Event()
+        self.streak = 0
+        self.last_alert = float("-inf")
+        self.clear()
 
-    while camera_active:
-        with frame_lock:
-            frame = latest_raw_frame.copy() if latest_raw_frame is not None else None
+    def clear(self):
+        with self.lock:
+            self.raw = self.annotated = None
+            self.people = self.without_gear = 0
+            self.missing = []
 
-        if frame is None:
-            time.sleep(0.01)
-            continue
+    def start(self):
+        threading.Thread(target=self.run, daemon=True).start()
 
-        frame_count += 1
+    def stop(self):
+        self.stopped.set()
 
-        if frame_count % (SKIP_FRAMES + 1) == 0:
-            results = model(frame, imgsz=320, verbose=False, device=device)
-            last_boxes = []
+    def run(self):
+        while not self.stopped.is_set():
+            cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG, [
+                cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, CONNECT_TIMEOUT_MS,
+                cv2.CAP_PROP_READ_TIMEOUT_MSEC, CONNECT_TIMEOUT_MS])
+            while not self.stopped.is_set():
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                h, w = frame.shape[:2]
+                if w > MAX_WIDTH:
+                    frame = cv2.resize(frame, (MAX_WIDTH, h * MAX_WIDTH // w))
+                with self.lock:
+                    self.raw = frame
+                self.status = "live"
+            cap.release()
+            # Never leave an old picture or an old "all clear" on screen.
+            self.status = "offline"
+            self.clear()
+            self.stopped.wait(RETRY_DELAY)
 
-            for result in results:
-                if result.boxes is not None and len(result.boxes) > 0:
-                    boxes = result.boxes.xyxy.cpu().numpy()
-                    confs = result.boxes.conf.cpu().numpy()
-                    cls_ids = result.boxes.cls.cpu().numpy()
-                    names = result.names
+    def take_frame(self):
+        """The newest frame that has not been checked yet, or None."""
+        with self.lock:
+            frame, self.raw = self.raw, None
+            return frame
 
-                    for i in range(len(boxes)):
-                        x1, y1, x2, y2 = map(int, boxes[i])
-                        conf = confs[i]
-                        class_name = names[int(cls_ids[i])]
-                        is_violation = is_missing_gear(class_name)
+    def update(self, frame, boxes):
+        people, without, _ = count_persons(boxes)
+        missing = sorted({MISSING_LABELS.get(b[5].lower(), b[5]) for b in boxes if b[6]})
+        annotated = draw(frame, boxes)
+        with self.lock:
+            if self.status != "live":
+                return
+            self.annotated = annotated
+            self.people, self.without_gear, self.missing = people, without, missing
+        self.streak = self.streak + 1 if missing else 0
+        now = time.monotonic()
+        # One alert per incident: when missing gear has been seen a few times in a row,
+        # and not again until the camera has been clear for a moment.
+        if self.streak == ALERT_AFTER and now - self.last_alert > ALERT_COOLDOWN:
+            self.last_alert = now
+            alerts.appendleft({"id": uuid.uuid4().hex, "camera_id": self.id,
+                               "missing": missing, "time": time.time()})
+        if self.streak >= ALERT_AFTER:
+            self.last_alert = now  # still the same incident
 
-                        last_boxes.append((x1, y1, x2, y2, conf, class_name, is_violation))
+    def to_json(self):
+        with self.lock:
+            return {"id": self.id, "name": self.name, "status": self.status,
+                    "address": urlsplit(self.url).hostname,  # never the login
+                    "people": self.people, "without_gear": self.without_gear,
+                    "missing": self.missing}
 
-            total_persons, persons_without, persons_with = count_persons(last_boxes)
 
-            with stats_lock:
-                stats["total_persons"] = total_persons
-                stats["persons_without_safety_gear"] = persons_without
-                stats["persons_with_safety_gear"] = persons_with
-                stats["percentage_without_gear"] = (persons_without / max(total_persons, 1)) * 100
-                stats["percentage_with_gear"] = (persons_with / max(total_persons, 1)) * 100
+# ---------- 5. Locations ----------
+# [{"id", "name", "cameras": [Camera, ...]}, ...]
+locations = []
+locations_lock = threading.RLock()
 
-        annotated = frame.copy()
-        for (x1, y1, x2, y2, conf, class_name, is_violation) in last_boxes:
-            color = (0, 0, 255) if is_violation else (0, 255, 0)
-            cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
-            cv2.putText(annotated, f"{class_name} {conf:.2f}", (x1, y1 - 10),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
 
-        encode_params = [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]
-        ret, buffer = cv2.imencode('.jpg', annotated, encode_params)
-        if ret:
-            with frame_lock:
-                latest_processed_frame = buffer.tobytes()
+def load_locations():
+    if not os.path.exists(CONFIG_PATH):
+        return
+    with open(CONFIG_PATH, encoding="utf-8") as f:
+        data = json.load(f)
+    with locations_lock:
+        locations[:] = [{**loc, "cameras": [Camera(**c) for c in loc["cameras"]]} for loc in data]
 
-def generate_frames():
-    """MJPEG generator – serves the latest processed frame."""
-    global camera_active
-    while camera_active:
-        with frame_lock:
-            frame_bytes = latest_processed_frame
 
-        if frame_bytes is None:
-            time.sleep(0.01)
-            continue
+def save_locations():
+    """Call with locations_lock held. Writes a new file first so a crash cannot lose the list."""
+    data = [{**loc, "cameras": [{"id": c.id, "name": c.name, "url": c.url} for c in loc["cameras"]]}
+            for loc in locations]
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, CONFIG_PATH)
 
-        yield (b'--frame\r\n'
-               b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-        time.sleep(1 / TARGET_FPS)
 
-# ---------- 6. Routes ----------
-@app.route('/video_feed')
-def video_feed():
-    if camera_active:
-        return Response(generate_frames(),
-                        mimetype='multipart/x-mixed-replace; boundary=frame')
-    else:
-        blank = np.zeros((FRAME_H, FRAME_W, 3), dtype=np.uint8)
-        _, buffer = cv2.imencode('.jpg', blank)
-        frame_bytes = buffer.tobytes()
+def all_cameras():
+    with locations_lock:
+        return [c for loc in locations for c in loc["cameras"]]
 
-        def generate_blank():
-            while True:
-                yield (b'--frame\r\n'
-                       b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-                time.sleep(1 / 10)
 
-        return Response(generate_blank(), mimetype='multipart/x-mixed-replace; boundary=frame')
+def find_camera(camera_id):
+    return next((c for c in all_cameras() if c.id == camera_id), None)
 
-# ✅ NEW: Set camera source before starting
-@app.route('/set_source', methods=['POST', 'OPTIONS'])
-def set_source():
-    """
-    Set the camera source. Must be called BEFORE /start_camera.
-    Body (JSON):
-      { "type": "webcam" }
-      { "type": "phone",  "phone_url": "http://192.168.1.5:8080/video" }
-      { "type": "cctv",   "rtsp_url":  "rtsp://admin:pass@192.168.1.10:554/stream1" }
-    """
-    if request.method == 'OPTIONS':
-        return jsonify({}), 200
 
-    if camera_active:
-        return jsonify({
-            "status": "error",
-            "detail": "Stop the camera first before switching source."
-        }), 400
+# ---------- 6. Detector ----------
+last_pass = float("-inf")
 
-    data = request.get_json(force=True)
-    src_type = data.get("type", "").lower()
 
-    if src_type not in ("webcam", "phone", "cctv"):
-        return jsonify({"status": "error", "detail": "type must be webcam | phone | cctv"}), 400
+def detector_thread():
+    """One model shared by every camera, checking their newest frames together."""
+    global last_pass
+    while True:
+        started = time.monotonic()
+        try:
+            work = [(c, f) for c in all_cameras() if (f := c.take_frame()) is not None]
+            for i in range(0, len(work), BATCH_SIZE):
+                batch = work[i:i + BATCH_SIZE]
+                results = model([f for _, f in batch], imgsz=IMAGE_SIZE, verbose=False, device=device)
+                for (camera, frame), result in zip(batch, results):
+                    boxes = []
+                    for (x1, y1, x2, y2), conf, cls in zip(result.boxes.xyxy.tolist(),
+                                                           result.boxes.conf.tolist(),
+                                                           result.boxes.cls.tolist()):
+                        name = result.names[int(cls)]
+                        boxes.append((int(x1), int(y1), int(x2), int(y2), conf, name, is_missing_gear(name)))
+                    camera.update(frame, boxes)
+            last_pass = time.monotonic()
+        except Exception as e:  # keep watching; the dashboard shows "Detector offline" meanwhile
+            print(f"[ERROR] Detection failed: {e}")
+            time.sleep(1)
+        time.sleep(max(0.01, DETECT_INTERVAL - (time.monotonic() - started)))
 
-    camera_source["type"] = src_type
 
-    if src_type == "phone":
-        url = data.get("phone_url", "").strip()
-        if not url:
-            return jsonify({"status": "error", "detail": "phone_url is required for type=phone"}), 400
-        camera_source["phone_url"] = url
+# ---------- 7. API ----------
+def text_field(data, key):
+    value = data.get(key) if isinstance(data, dict) else None
+    return value.strip() if isinstance(value, str) else ""
 
-    elif src_type == "cctv":
-        url = data.get("rtsp_url", "").strip()
-        if not url:
-            return jsonify({"status": "error", "detail": "rtsp_url is required for type=cctv"}), 400
-        camera_source["rtsp_url"] = url
 
-    return jsonify({"status": "Source updated", "camera_source": camera_source}), 200
+def error(message, code=400):
+    return jsonify({"error": message}), code
 
-@app.route('/start_camera', methods=['POST', 'OPTIONS'])
-def start_camera():
-    if request.method == 'OPTIONS':
-        return jsonify({}), 200
 
-    global camera, camera_active
+@app.get("/api/status")
+def status():
+    """Everything the dashboard needs, in one call."""
+    with locations_lock:
+        data = [{"id": loc["id"], "name": loc["name"], "cameras": [c.to_json() for c in loc["cameras"]]}
+                for loc in locations]
+    return jsonify({"detector_ok": time.monotonic() - last_pass < 10,
+                    "locations": data, "alerts": list(alerts)})
+
+
+@app.post("/api/locations")
+def add_location():
+    name = text_field(request.get_json(silent=True), "name")
+    if not name or len(name) > 60:
+        return error("Enter a location name of up to 60 characters.")
+    with locations_lock:
+        if any(loc["name"].lower() == name.lower() for loc in locations):
+            return error("A location with that name already exists.")
+        location = {"id": uuid.uuid4().hex[:8], "name": name, "cameras": []}
+        locations.append(location)
+        save_locations()
+    return jsonify({"id": location["id"]}), 201
+
+
+@app.delete("/api/locations/<location_id>")
+def delete_location(location_id):
+    with locations_lock:
+        location = next((loc for loc in locations if loc["id"] == location_id), None)
+        if location is None:
+            return error("That location no longer exists.", 404)
+        locations.remove(location)
+        save_locations()
+    for camera in location["cameras"]:
+        camera.stop()
+    return "", 204
+
+
+@app.post("/api/locations/<location_id>/cameras")
+def add_camera(location_id):
+    data = request.get_json(silent=True)
+    name, url = text_field(data, "name"), text_field(data, "url")
+    if not name or len(name) > 60:
+        return error("Enter a camera name of up to 60 characters.")
     try:
-        if camera_active:
-            return jsonify({"status": "Camera already running"}), 200
+        parts = urlsplit(url)
+        valid = parts.scheme in ("rtsp", "rtsps") and bool(parts.hostname)
+    except ValueError:
+        valid = False
+    if not valid:
+        return error("Enter a CCTV link that starts with rtsp://")
+    with locations_lock:
+        location = next((loc for loc in locations if loc["id"] == location_id), None)
+        if location is None:
+            return error("That location no longer exists.", 404)
+        camera = Camera(uuid.uuid4().hex[:8], name, url)
+        location["cameras"].append(camera)
+        save_locations()
+    camera.start()
+    return jsonify({"id": camera.id}), 201
 
-        cam = open_camera()
-        if cam is None:
-            return jsonify({
-                "status": "error",
-                "detail": f"Could not open {camera_source['type']} camera. Check URL/connection."
-            }), 500
 
-        camera = cam
-        camera_active = True
-        reset_stats()
+@app.delete("/api/cameras/<camera_id>")
+def delete_camera(camera_id):
+    with locations_lock:
+        camera = find_camera(camera_id)
+        if camera is None:
+            return error("That camera no longer exists.", 404)
+        for loc in locations:
+            if camera in loc["cameras"]:
+                loc["cameras"].remove(camera)
+        save_locations()
+    camera.stop()
+    return "", 204
 
-        threading.Thread(target=camera_reader_thread, daemon=True).start()
-        threading.Thread(target=inference_thread, daemon=True).start()
 
-        return jsonify({
-            "status": "Camera started",
-            "source": camera_source["type"]
-        }), 200
-    except Exception as e:
-        return jsonify({"status": f"Error starting camera: {str(e)}"}), 500
+@app.get("/api/cameras/<camera_id>/snapshot")
+def snapshot(camera_id):
+    """
+    Newest checked frame. The dashboard asks for these repeatedly instead of holding a
+    video stream open, because browsers allow only six open connections per server.
+    """
+    camera = find_camera(camera_id)
+    frame = camera.annotated if camera else None
+    if frame is None:
+        return error("No picture from this camera.", 404)
+    _, buffer = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+    return Response(buffer.tobytes(), mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
 
-@app.route('/stop_camera', methods=['POST', 'OPTIONS'])
-def stop_camera():
-    if request.method == 'OPTIONS':
-        return jsonify({}), 200
 
-    global camera, camera_active
-    try:
-        if camera_active:
-            camera_active = False
-            time.sleep(0.3)
-            if camera is not None:
-                camera.release()
-                camera = None
-            reset_stats()
-            return jsonify({"status": "Camera stopped"}), 200
-        return jsonify({"status": "Camera not running"}), 200
-    except Exception as e:
-        return jsonify({"status": f"Error stopping camera: {str(e)}"}), 500
+# ---------- 8. Run ----------
+def start():
+    load_locations()
+    for camera in all_cameras():
+        camera.start()
+    threading.Thread(target=detector_thread, daemon=True).start()
 
-@app.route('/get_stats')
-def get_stats():
-    with stats_lock:
-        return jsonify(stats.copy())
 
-@app.route('/get_source')
-def get_source():
-    """Return the currently configured camera source."""
-    return jsonify(camera_source)
-
-@app.route('/health')
-def health_check():
-    return jsonify({
-        "status": "Backend running",
-        "camera_active": camera_active,
-        "device": device,
-        "source": camera_source["type"]
-    })
-
-# ---------- 7. Run ----------
-if __name__ == '__main__':
-    app.run(host='localhost', port=5000, debug=True, threaded=True, use_reloader=False)
+if __name__ == "__main__":
+    start()
+    app.run(host="localhost", port=5000, threaded=True)

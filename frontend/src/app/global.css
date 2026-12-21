@@ -72,6 +72,11 @@
   }
 }
 
+/* Overall UI size: every rem-based font and spacing scales from this. */
+html {
+  font-size: 87.5%;
+}
+
 /* Landing page */
 .hazard-stripe {
   background: repeating-linear-gradient(-45deg, #f9a800 0 22px, #000 22px 44px);

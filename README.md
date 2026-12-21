@@ -1,61 +1,74 @@
-<h1>Construction Safety Gear Detection using YOLO & OpenCV</h1>
-<br>
-This project uses YOLO (You Only Look Once) object detection with OpenCV to monitor video streams and detect whether individuals on a construction site are wearing required safety gear such as:
+# SafetyAI: CCTV Safety Gear Monitoring with YOLO
 
-<ul> Helmet</ul>
+SafetyAI watches your existing CCTV cameras and flags workers on a construction site who are not wearing the required safety gear:
 
-<ul> Safety Vest</ul>
+- Hard hat
+- Mask
+- Safety vest
 
-<ul>Safety Glasses </ul>
+Cameras are grouped into locations, like folders. Open a location to watch all of its cameras at once, or open one camera full size. When missing gear is seen, the camera, its location and an alert list turn red.
 
+## 🚧 Use Case
+Ensuring worker safety is crucial at construction sites. SafetyAI checks every camera continuously, helping supervisors spot missing gear while people are still on site and reduce the risk of accidents.
 
-A Streamlit-based web interface allows users to upload video files or stream video feeds and view real-time detections.
+## Features
+- Real-time detection of safety gear on every CCTV camera at once
+- Locations (folders) that each hold any number of cameras
+- Camera grid per location, an all-cameras wall and a full-size single camera view
+- Alert list showing when and where missing gear was seen
+- Cameras that drop out are shown as offline and reconnect by themselves
+- REST API for integration with other applications
 
-<h2>🚧 Use Case</h2>
-Ensuring worker safety is crucial at construction sites. This application automates the process of verifying compliance with safety protocols, helping supervisors monitor gear usage and reduce the risk of accidents.
-
-<h2> Features</h2>
-<ul>Real-time detection of safety gear on people in video</ul>
-
-<ul>React web app for ease of use</ul>
-
-<ul>Seamless integration to other large applications</ul>
-
-<h2>📦 Tech Stack</h2>
-<ul>YOLOv5/YOLOv8 (custom-trained or pre-trained weights)</ul>
-
-<ul>OpenCV for video processing</ul>
-
-<ul>React for the frontend interface</ul>
-
-<ul>Python (3.10+)</ul>
-
-
+## 📦 Tech Stack
+- YOLOv8 (custom-trained weights in `backend/models/best.pt`)
+- OpenCV for reading RTSP streams
+- Flask backend
+- Next.js and React for the control room interface
+- Python 3.10+
 
 ## Setup Instructions
 
 ### 1. Clone the Repository
-git clone https://github.com/yourusername/atharvadeo101-safety-checking-usingyolo.git
-cd atharvadeo101-safety-checking-usingyolo
+```
+git clone https://github.com/AtharvaDeo101/Safety-Checking-UsingYolo.git
+cd Safety-Checking-UsingYolo
+```
 
-### 2. Running the Application
-#### Start the Backend
-- From the backend/ directory:
-python app.py
+### 2. Start the Backend
+From the project folder, using the virtual environment that has the packages from `backend/requirements.txt`:
+```
+.\.venv\Scripts\python.exe backend\app.py
+```
+It runs at http://localhost:5000 and keeps watching every saved camera.
 
-#### Start the Frontend
-- From the frontend/ directory (in a separate terminal):
+### 3. Start the Frontend
+In a separate terminal:
+```
+cd frontend
 npm run dev
+```
 
-### Access the App
-- Open your browser and navigate to http://localhost:3000.
+### 4. Open the Control Room
+Go to http://localhost:3000/dashboard.
 
-### Usage
-- Start Camera: Initiates the webcam feed and starts detecting safety gear.
-- Stop Camera: Stops the feed and releases the camera.
+## Usage
+1. **Add location:** create a folder for a place you watch, such as "North gate".
+2. **Add camera:** open the location, give the camera a name and paste its RTSP link, for example `rtsp://user:password@192.168.1.20:554/stream1`. Test the link in VLC (Media, Open Network Stream) first.
+3. **Watch:** click a camera for the full-size view, or choose **All cameras** to see every camera together.
 
-### Detection Legend:
-- **Green:** Safety equipment present (e.g., Hardhat, Safety Vest).
-- **Red:** Safety equipment missing (e.g., NO-Hardhat, NO-Mask).
+Locations and cameras are saved in `backend/cameras.json`. That file contains camera logins, so it is kept out of git.
 
-  
+## Status Colours
+- **Red:** safety gear missing
+- **Green:** people in view, no missing gear
+- **Blue:** monitoring, no one in view
+- **Yellow:** detector offline, nobody is being checked
+- **Grey:** camera offline or connecting
+
+Boxes on the picture are green for gear that is present and red for gear that is missing (for example NO-Hardhat, NO-Mask).
+
+## Tests
+```
+.\.venv\Scripts\python.exe backend\test_counts.py
+.\.venv\Scripts\python.exe backend\test_cameras.py
+```

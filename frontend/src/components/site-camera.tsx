@@ -86,13 +86,13 @@ export function SiteCamera() {
           <Detection x={1060} y={172} w={220} h={470} label="Safety gear on" color={OK} />
           <Detection x={645} y={172} w={230} h={470} label="No hard hat" color={MISSING} className="alert-flash" />
         </svg>
-        <div className="flex flex-col gap-1 bg-[#C8102E] px-5 py-4 text-white sm:flex-row sm:items-center sm:justify-between">
-          <p className="text-2xl font-bold tracking-tight md:text-3xl">Hard hat missing</p>
-          <p className="text-base md:text-lg">1 of 3 workers needs attention</p>
+        <div className="flex flex-col gap-1 bg-[#C8102E] px-5 py-3 text-white sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-xl font-bold tracking-tight md:text-2xl">Hard hat missing</p>
+          <p className="text-base">1 of 3 workers needs attention</p>
         </div>
       </div>
       <figcaption className="mt-3 text-sm text-neutral-600 dark:text-neutral-400">
-        Illustration of a detection. Open the live demo to run it on your own camera.
+        Illustration of a detection. Open the control room to run it on your own CCTV cameras.
       </figcaption>
     </figure>
   )
