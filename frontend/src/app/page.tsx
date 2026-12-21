@@ -59,7 +59,7 @@ const questions = [
 const stats = [
   ["3", "Types of safety gear checked"],
   ["10", "Detection categories"],
-  ["1 s", "Status update for every camera"],
+  ["30", "Frames per second in the full camera view"],
 ]
 
 export default function LandingPage() {
@@ -167,7 +167,7 @@ export default function LandingPage() {
                 coverClass="h-48 bg-[#F9A800] text-black"
                 cover={<AlertTriangle className="h-2/3 w-2/3" />}
               >
-                Easy API integration with existing security systems, CCTV networks, and enterprise software through RESTful APIs. Your own software can add or remove cameras, show the marked-up pictures and
+                Easy API integration with existing security systems, CCTV networks, and enterprise software through a REST API and a live WebSocket connection. Your own software can add or remove cameras, show the marked-up pictures and
                 read the live status of every camera, so alerts can appear in the tools your team already uses.
               </Feature>
               <Feature
@@ -175,7 +175,7 @@ export default function LandingPage() {
                 coverClass="h-48 bg-[#237F52] text-white"
                 cover={<ClipboardCheck className="h-2/3 w-2/3" />}
               >
-                Helps safety teams spot missing gear as it happens, with live counts of people who need attention. For every camera you see how many people are in view and how many are missing gear, refreshed every second,
+                Helps safety teams spot missing gear as it happens, with live counts of people who need attention. For every camera you see how many people are in view and how many are missing gear, updated the moment it changes,
                 plus a list of alerts showing when and where each one happened.
               </Feature>
             </div>

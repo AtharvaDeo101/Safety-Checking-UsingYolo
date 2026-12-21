@@ -35,7 +35,8 @@ camera = app.find_camera(cam)
 frame = np.zeros((300, 300, 3), np.uint8)
 bad_boxes = [(0, 0, 100, 300, .9, "Person", False), (30, 0, 70, 40, .9, "NO-Hardhat", True)]
 camera.update(frame, bad_boxes)
-assert camera.annotated is None  # ignored while not live
+assert camera.boxes is None  # ignored while not live
+camera.latest = frame
 camera.status = "live"
 for expected in (0, 0, 1, 1, 1, 1):  # a long incident is still one alert
     camera.update(frame.copy(), bad_boxes)

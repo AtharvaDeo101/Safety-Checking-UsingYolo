@@ -1,10 +1,11 @@
 "use client"
 
-import { Suspense, useEffect, useState, type FormEvent, type ReactNode } from "react"
+import { Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
 import { GeistSans } from "geist/font/sans"
 import { Bell, ChevronRight, Folder, FolderOpen, LayoutGrid, Plus, Shield, Trash2, VideoOff } from "lucide-react"
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
+import { refreshStatus, useLive, watchCamera } from "@/lib/live"
 import { focus } from "@/lib/styles"
 
 const API = "http://localhost:5000/api"
@@ -51,12 +52,35 @@ async function send(path: string, method: "POST" | "DELETE", body?: object) {
   return res.status === 204 ? null : res.json()
 }
 
-/** Asks for a fresh picture as soon as the last one has loaded, so a slow camera never queues up requests. */
-function Feed({ camera, every }: { camera: Camera; every: number }) {
-  const [n, setN] = useState(0)
-  const [ok, setOk] = useState(false)
+/** Draws the frames the live connection brings for this camera. A frame that arrives while the last is still being drawn is skipped. */
+function Feed({ camera, fps }: { camera: Camera; fps: number }) {
+  const canvas = useRef<HTMLCanvasElement>(null)
+  const [shown, setShown] = useState(false)
   const live = camera.status === "live"
-  useEffect(() => setOk(false), [camera.id])
+  useEffect(() => {
+    if (!live) return
+    let active = true
+    let busy = false
+    const stop = watchCamera(camera.id, fps, async (jpeg) => {
+      if (busy) return
+      busy = true
+      try {
+        const bitmap = await createImageBitmap(jpeg)
+        const c = canvas.current
+        if (active && c) {
+          if (c.width !== bitmap.width || c.height !== bitmap.height) { c.width = bitmap.width; c.height = bitmap.height }
+          c.getContext("2d")?.drawImage(bitmap, 0, 0)
+          setShown(true)
+        }
+        bitmap.close()
+      } catch {
+        // A damaged frame: wait for the next one.
+      } finally {
+        busy = false
+      }
+    })
+    return () => { active = false; stop(); setShown(false) }
+  }, [camera.id, fps, live])
   if (!live) {
     return (
       <div className="flex h-full items-center justify-center text-neutral-500">
@@ -65,13 +89,11 @@ function Feed({ camera, every }: { camera: Camera; every: number }) {
     )
   }
   return (
-    // eslint-disable-next-line @next/next/no-img-element
-    <img
-      src={`${API}/cameras/${camera.id}/snapshot?n=${n}`}
-      alt={`Live picture from ${camera.name}`}
-      className={`h-full w-full object-contain ${ok ? "" : "invisible"}`}
-      onLoad={() => { setOk(true); setTimeout(() => setN((x) => x + 1), every) }}
-      onError={() => { setOk(false); setTimeout(() => setN((x) => x + 1), 1000) }}
+    <canvas
+      ref={canvas}
+      role="img"
+      aria-label={`Live picture from ${camera.name}`}
+      className={`h-full w-full object-contain ${shown ? "" : "invisible"}`}
     />
   )
 }
@@ -93,7 +115,7 @@ function Tile({ camera, detectorOk, place }: { camera: Camera; detectorOk: boole
       className={`group block overflow-hidden rounded-md border-2 bg-black ${describe(camera, detectorOk).tone.split(" ")[0]} ${focus}`}
     >
       <div className="relative aspect-video">
-        <Feed camera={camera} every={400} />
+        <Feed camera={camera} fps={6} />
         <p className="absolute left-2 top-2 rounded bg-black/70 px-2 py-1 text-sm font-semibold text-white group-hover:underline">
           {camera.name}
           {place && <span className="font-normal text-neutral-300"> in {place}</span>}
@@ -172,27 +194,13 @@ const cameraFields = [
 function ControlRoom() {
   const params = useSearchParams()
   const router = useRouter()
-  const [status, setStatus] = useState<Status | null>(null)
-  const [online, setOnline] = useState<boolean | null>(null)
+  const { status, online } = useLive<Status>()
   const [adding, setAdding] = useState<"location" | "camera" | null>(null)
   const [now, setNow] = useState<Date | null>(null)
 
   useEffect(() => {
-    let stop = false
-    async function poll() {
-      try {
-        const res = await fetch(`${API}/status`, { cache: "no-store" })
-        if (!res.ok) throw new Error()
-        const data = (await res.json()) as Status
-        if (!stop) { setStatus(data); setOnline(true) }
-      } catch {
-        if (!stop) setOnline(false)
-      }
-      if (!stop) setTimeout(poll, 1000)
-    }
-    poll()
     const clock = setInterval(() => setNow(new Date()), 1000)
-    return () => { stop = true; clearInterval(clock) }
+    return () => clearInterval(clock)
   }, [])
 
   // Without the service nothing is known, so never show its last counts as if they were current.
@@ -211,24 +219,19 @@ function ControlRoom() {
 
   useEffect(() => setAdding(null), [locationId, cameraId])
 
-  async function refresh() {
-    const res = await fetch(`${API}/status`, { cache: "no-store" })
-    if (res.ok) setStatus(await res.json())
-  }
-
   async function deleteLocation(l: Location) {
     const extra = l.cameras.length ? ` and its ${l.cameras.length} camera${l.cameras.length === 1 ? "" : "s"}` : ""
     if (!window.confirm(`Delete ${l.name}${extra}?${extra ? " You will need the RTSP links to add them again." : ""}`)) return
     await send(`/locations/${l.id}`, "DELETE").catch((e) => window.alert(e.message))
     router.push("/dashboard")
-    refresh()
+    refreshStatus()
   }
 
   async function deleteCamera(c: Camera, l: Location) {
     if (!window.confirm(`Delete ${c.name}? You will need its RTSP link to add it again.`)) return
     await send(`/cameras/${c.id}`, "DELETE").catch((e) => window.alert(e.message))
     router.push(`?location=${l.id}`)
-    refresh()
+    refreshStatus()
   }
 
   // ── Main area: locations, one location, all cameras, or one camera ──
@@ -246,7 +249,7 @@ function ControlRoom() {
         <div className="grid gap-6 2xl:grid-cols-[minmax(0,1fr)_18rem]">
           <div className={`overflow-hidden rounded-md border-2 bg-black ${describe(camera, detectorOk).tone.split(" ")[0]}`}>
             <div className="aspect-video max-h-[70vh] w-full">
-              <Feed camera={camera} every={80} />
+              <Feed camera={camera} fps={30} />
             </div>
             <StatusBar camera={camera} detectorOk={detectorOk} large />
           </div>
@@ -310,7 +313,7 @@ function ControlRoom() {
               fields={cameraFields}
               submit="Add camera"
               onCancel={location.cameras.length ? () => setAdding(null) : undefined}
-              onSubmit={async (v) => { await send(`/locations/${location.id}/cameras`, "POST", v); setAdding(null); await refresh() }}
+              onSubmit={async (v) => { await send(`/locations/${location.id}/cameras`, "POST", v); setAdding(null); await refreshStatus() }}
             />
           </div>
         )}
@@ -353,7 +356,7 @@ function ControlRoom() {
                 fields={[{ name: "name", label: "Location name", placeholder: "North gate" }]}
                 submit="Add location"
                 onCancel={() => { setAdding(null); router.push("/dashboard") }}
-                onSubmit={async (v) => { const { id } = await send("/locations", "POST", v); router.push(`?location=${id}`); await refresh() }}
+                onSubmit={async (v) => { const { id } = await send("/locations", "POST", v); router.push(`?location=${id}`); await refreshStatus() }}
               />
             ) : (
               <button type="button" onClick={() => setAdding("location")} className={`flex h-full min-h-40 w-full flex-col items-center justify-center gap-2 rounded-md border-2 border-dashed border-neutral-700 text-neutral-300 hover:border-neutral-500 hover:text-white ${focus}`}>

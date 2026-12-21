@@ -7,15 +7,20 @@ import uuid
 from collections import deque
 from urllib.parse import urlsplit
 
+# Read RTSP over TCP. The default (UDP) drops packets, which smears the picture until the next keyframe.
+os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 import cv2
 import torch
 from flask import Flask, Response, jsonify, request
 from flask_cors import CORS
+from flask_sock import Sock
 from ultralytics import YOLO
 
+DASHBOARD_ORIGIN = "http://localhost:3000"
 app = Flask(__name__)
+sock = Sock(app)
 CORS(app,
-     origins=["http://localhost:3000"],
+     origins=[DASHBOARD_ORIGIN],
      allow_headers=["Content-Type"],
      methods=["GET", "POST", "DELETE", "OPTIONS"])
 
@@ -42,6 +47,8 @@ CONNECT_TIMEOUT_MS = 10000
 RETRY_DELAY = 5            # seconds before reconnecting to a lost camera
 ALERT_AFTER = 3            # detections in a row before an alert is logged
 ALERT_COOLDOWN = 30        # seconds a camera must be clear before a new incident is logged
+MAX_FPS = 30               # most frames a second sent to one screen for one camera
+MAX_WATCHED = 64           # most cameras one screen can watch at once
 
 # ---------- 3. Detection helpers ----------
 GEAR_CLASSES = {"hardhat", "mask", "safety vest", "safety_vest", "vest"}
@@ -97,11 +104,14 @@ class Camera:
         self.stopped = threading.Event()
         self.streak = 0
         self.last_alert = float("-inf")
+        self.seq = 0                  # goes up whenever the picture changes
         self.clear()
 
     def clear(self):
         with self.lock:
-            self.raw = self.annotated = None
+            self.raw = self.latest = None  # raw: waiting for the detector; latest: shown on screen
+            self.boxes = None             # last detections, drawn on every frame shown
+            self.cached = None            # (seq, JPEG) of the newest picture
             self.people = self.without_gear = 0
             self.missing = []
 
@@ -124,7 +134,8 @@ class Camera:
                 if w > MAX_WIDTH:
                     frame = cv2.resize(frame, (MAX_WIDTH, h * MAX_WIDTH // w))
                 with self.lock:
-                    self.raw = frame
+                    self.raw = self.latest = frame
+                    self.seq += 1
                 self.status = "live"
             cap.release()
             # Never leave an old picture or an old "all clear" on screen.
@@ -141,11 +152,11 @@ class Camera:
     def update(self, frame, boxes):
         people, without, _ = count_persons(boxes)
         missing = sorted({MISSING_LABELS.get(b[5].lower(), b[5]) for b in boxes if b[6]})
-        annotated = draw(frame, boxes)
         with self.lock:
             if self.status != "live":
                 return
-            self.annotated = annotated
+            self.boxes = boxes
+            self.seq += 1
             self.people, self.without_gear, self.missing = people, without, missing
         self.streak = self.streak + 1 if missing else 0
         now = time.monotonic()
@@ -157,6 +168,25 @@ class Camera:
                                "missing": missing, "time": time.time()})
         if self.streak >= ALERT_AFTER:
             self.last_alert = now  # still the same incident
+
+    def jpeg(self):
+        """
+        (seq, JPEG) of the newest frame with the last detections drawn on it, so the video plays
+        at the camera's speed while boxes update as fast as the detector runs. Encoded once
+        however many screens watch it. The JPEG is None until the first frame has been checked.
+        """
+        with self.lock:
+            seq, cached, frame, boxes = self.seq, self.cached, self.latest, self.boxes
+        if frame is None or boxes is None:
+            return seq, None
+        if cached and cached[0] == seq:
+            return cached
+        _, buffer = cv2.imencode(".jpg", draw(frame.copy(), boxes), [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+        result = (seq, buffer.tobytes())
+        with self.lock:
+            if self.seq == seq:
+                self.cached = result
+        return result
 
     def to_json(self):
         with self.lock:
@@ -239,14 +269,17 @@ def error(message, code=400):
     return jsonify({"error": message}), code
 
 
-@app.get("/api/status")
-def status():
-    """Everything the dashboard needs, in one call."""
+def status_json():
+    """Everything the dashboard needs, in one message."""
     with locations_lock:
         data = [{"id": loc["id"], "name": loc["name"], "cameras": [c.to_json() for c in loc["cameras"]]}
                 for loc in locations]
-    return jsonify({"detector_ok": time.monotonic() - last_pass < 10,
-                    "locations": data, "alerts": list(alerts)})
+    return {"detector_ok": time.monotonic() - last_pass < 10, "locations": data, "alerts": list(alerts)}
+
+
+@app.get("/api/status")
+def status():
+    return jsonify(status_json())
 
 
 @app.post("/api/locations")
@@ -317,18 +350,68 @@ def delete_camera(camera_id):
 @app.get("/api/cameras/<camera_id>/snapshot")
 def snapshot(camera_id):
     """
-    Newest checked frame. The dashboard asks for these repeatedly instead of holding a
+    Newest frame with detections. The dashboard asks for these repeatedly instead of holding a
     video stream open, because browsers allow only six open connections per server.
     """
     camera = find_camera(camera_id)
-    frame = camera.annotated if camera else None
-    if frame is None:
+    jpeg = camera.jpeg()[1] if camera else None
+    if jpeg is None:
         return error("No picture from this camera.", 404)
-    _, buffer = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
-    return Response(buffer.tobytes(), mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
+    return Response(jpeg, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
-# ---------- 8. Run ----------
+# ---------- 8. Live connection ----------
+@app.before_request
+def only_the_dashboard_may_connect():
+    # CORS does not cover WebSockets, so without this any website could watch the cameras.
+    if request.path == "/ws" and request.headers.get("Origin") != DASHBOARD_ORIGIN:
+        return error("Not allowed.", 403)
+
+
+def parse_watch(message):
+    """{"type": "watch", "cameras": {id: fps}} -> {id: fps}, or None if it is not a valid watch."""
+    try:
+        data = json.loads(message)
+    except (TypeError, ValueError):
+        return None
+    cameras = data.get("cameras") if isinstance(data, dict) and data.get("type") == "watch" else None
+    if not isinstance(cameras, dict):
+        return None
+    return {cid: min(max(fps, 1), MAX_FPS) for cid, fps in list(cameras.items())[:MAX_WATCHED]
+            if 0 < len(cid) <= 32 and isinstance(fps, (int, float)) and not isinstance(fps, bool)}
+
+
+@sock.route("/ws")
+def live(ws):
+    """
+    One connection per dashboard screen. The screen says which cameras it shows and how fast;
+    this sends their newest frames (one byte id length, the id, then the JPEG) and the status
+    whenever it changes. A slow screen simply skips frames, so the video never falls behind.
+    """
+    watching = {}  # camera id -> {"fps", "sent" (time), "seq"}
+    last_status, status_sent, status_checked = None, 0.0, 0.0
+    while True:
+        message = ws.receive(timeout=0.01)
+        if message is not None and (wanted := parse_watch(message)) is not None:
+            watching = {cid: {"sent": 0.0, "seq": -1, **watching.get(cid, {}), "fps": fps} for cid, fps in wanted.items()}
+        now = time.monotonic()
+        if now - status_checked >= 0.1:
+            status_checked = now
+            state = json.dumps({"type": "status", **status_json()})
+            if state != last_status or now - status_sent > 5:
+                ws.send(state)
+                last_status, status_sent = state, now
+        for cid, w in watching.items():
+            if now - w["sent"] < 1 / w["fps"] or (camera := find_camera(cid)) is None:
+                continue
+            seq, jpeg = camera.jpeg()
+            if jpeg is not None and seq != w["seq"]:
+                tag = cid.encode()
+                ws.send(bytes([len(tag)]) + tag + jpeg)
+                w["sent"], w["seq"] = now, seq
+
+
+# ---------- 9. Run ----------
 def start():
     load_locations()
     for camera in all_cameras():

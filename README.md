@@ -17,12 +17,13 @@ Ensuring worker safety is crucial at construction sites. SafetyAI checks every c
 - Camera grid per location, an all-cameras wall and a full-size single camera view
 - Alert list showing when and where missing gear was seen
 - Cameras that drop out are shown as offline and reconnect by themselves
+- Live updates over a WebSocket: smooth video and instant alerts
 - REST API for integration with other applications
 
 ## 📦 Tech Stack
 - YOLOv8 (custom-trained weights in `backend/models/best.pt`)
 - OpenCV for reading RTSP streams
-- Flask backend
+- Flask backend with WebSockets (flask-sock)
 - Next.js and React for the control room interface
 - Python 3.10+
 
@@ -67,8 +68,18 @@ Locations and cameras are saved in `backend/cameras.json`. That file contains ca
 
 Boxes on the picture are green for gear that is present and red for gear that is missing (for example NO-Hardhat, NO-Mask).
 
+## Live Connection
+The dashboard opens one WebSocket to `ws://localhost:5000/ws`. Only pages served from `http://localhost:3000` may connect.
+
+- **Browser to backend:** `{"type": "watch", "cameras": {"<camera id>": 6}}` lists the cameras on screen and the frames per second wanted for each (1 to 30). Send it again whenever the view changes.
+- **Backend to browser, text:** `{"type": "status", "detector_ok", "locations", "alerts"}`, sent whenever something changes and at least every 5 seconds.
+- **Backend to browser, binary:** one byte with the length of the camera id, the camera id, then a JPEG. A slow screen skips frames instead of falling behind.
+
+The REST endpoints stay available: `GET /api/status`, `GET /api/cameras/<id>/snapshot`, and the endpoints that add and delete locations and cameras.
+
 ## Tests
 ```
 .\.venv\Scripts\python.exe backend\test_counts.py
 .\.venv\Scripts\python.exe backend\test_cameras.py
+.\.venv\Scripts\python.exe backend\test_ws.py
 ```
